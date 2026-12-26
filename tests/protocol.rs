@@ -42,6 +42,7 @@ fn config(capture_connector: bool) -> Uac2Config {
         playback_name: None,
         capture_name: None,
         capture_connector,
+        playback_volume: false,
     }
 }
 

@@ -1,18 +1,20 @@
 //! Exports test devices and checks Windows plays and records through them (see the Windows CI job).
 //!
-//! - `uac2_probe serve --devices 2x2,8x8,2x2@44100 --seconds 120 [--attach] [--stop-file F] [--expect]`:
-//!   exports one device per `<playback>x<capture>[@<rate>]` (48 kHz by default), named `Probe <spec>`.
-//!   Capture channels carry a 1 kHz sine. With `--expect`, exits with an error unless every device's playback
-//!   channels received audio and its capture was read.
+//! - `uac2_probe serve --devices 2x2,8x8,2x2@44100,2x0+volume --seconds 120 [--attach] [--stop-file F] [--expect]`:
+//!   exports one device per `<playback>x<capture>[@<rate>][+volume]` (48 kHz by default; `+volume`: with volume
+//!   controls), named `Probe <spec>`. Capture channels carry a 1 kHz sine. With `--expect`, exits with an error
+//!   unless every device's playback channels received audio (at full level, though Windows turned the volume down,
+//!   where there are controls) and its capture was read.
 //! - Windows only: `uac2_probe list`, `uac2_probe render-test --endpoint NAME [--exclusive]` (NAME: the
 //!   device's, e.g. `Probe 2x2`),
-//!   `uac2_probe capture-test --endpoint NAME [--exclusive]`.
+//!   `uac2_probe capture-test --endpoint NAME [--exclusive]`, `uac2_probe volume-test --endpoint NAME`: turns a
+//!   probe device's output down to -20 dB, which the device must do itself (`+volume`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
+use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams, Volume};
 use usbip_audio::{usbip_exe, MonotonicClock, Server};
 
 const DEFAULT_RATE: u32 = 48000;
@@ -26,6 +28,8 @@ struct Stats {
     capture_frames: AtomicU64,
     last_playback_frame: AtomicU64,
     playback_gaps: AtomicU64,
+    /// what Windows set last
+    volume: Mutex<Option<Volume>>,
 }
 
 struct Probe {
@@ -65,6 +69,10 @@ impl Uac2Streams for Probe {
         }
         self.stats.capture_frames.fetch_add((samples.len() / self.capture_channels) as u64, Ordering::Relaxed);
     }
+
+    fn volume(&self, volume: Volume) {
+        *self.stats.volume.lock().unwrap() = Some(volume);
+    }
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -81,7 +89,8 @@ fn serve(args: &[String]) -> Result<(), String> {
 
     let mut devices = BTreeMap::new();
     for (index, spec) in specs.split(',').enumerate() {
-        let (channels, rate) = spec.split_once('@').unwrap_or((spec, ""));
+        let (format, volume) = spec.strip_suffix("+volume").map_or((spec, false), |format| (format, true));
+        let (channels, rate) = format.split_once('@').unwrap_or((format, ""));
         let rate: u32 = if rate.is_empty() { DEFAULT_RATE } else { rate.parse().map_err(|_| "rate")? };
         let (playback, capture) = channels.split_once('x').ok_or(format!("bad device {spec:?}"))?;
         let (playback, capture): (u16, u16) =
@@ -99,6 +108,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             playback_name: None,
             capture_name: None,
             capture_connector: false,
+            playback_volume: volume,
         };
         let probe = Arc::new(Probe {
             playback_channels: playback as usize,
@@ -150,6 +160,16 @@ fn serve(args: &[String]) -> Result<(), String> {
             failures
                 .push(format!("{spec}: playback channels without audio: {silent:?} of {}", probe.playback_channels));
         }
+        if spec.ends_with("+volume") {
+            // render-test plays at half of full scale
+            let volume = *stats.volume.lock().unwrap();
+            println!("  volume: {volume:?}");
+            let turned_down = volume.is_some_and(|v| (v.db + 20.0).abs() < 0.1 && !v.muted);
+            let lowered = channels.iter().any(|c| c.0 < (0.45 * i32::MAX as f64) as i64);
+            if !turned_down || lowered {
+                failures.push(format!("{spec}: volume {volume:?}, samples lowered: {lowered}"));
+            }
+        }
         if probe.capture_channels > 0 && capture < probe.rate as u64 {
             failures.push(format!("{spec}: capture read for less than a second"));
         }
@@ -177,7 +197,9 @@ fn main() {
         Some("render-test") => wasapi::render_test(arg(&args, "--endpoint").unwrap_or_default(), exclusive),
         #[cfg(windows)]
         Some("capture-test") => wasapi::capture_test(arg(&args, "--endpoint").unwrap_or_default(), exclusive),
-        _ => Err("usage: uac2_probe serve|list|render-test|capture-test ...".into()),
+        #[cfg(windows)]
+        Some("volume-test") => wasapi::volume_test(arg(&args, "--endpoint").unwrap_or_default()),
+        _ => Err("usage: uac2_probe serve|list|render-test|capture-test|volume-test ...".into()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -190,6 +212,7 @@ mod wasapi {
     use std::time::{Duration, Instant};
     use windows::core::GUID;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
@@ -345,6 +368,25 @@ mod wasapi {
         }
         unsafe { client.Stop() }.map_err(at("Stop"))?;
         println!("rendered {frame} frames of 440 Hz to {name} ({channels} channels, {})", stream.mode());
+        Ok(())
+    }
+
+    pub fn volume_test(name: &str) -> Result<(), String> {
+        let (name, device) = endpoint(eRender, name)?;
+        // someone may be listening to other outputs
+        if !name.contains("Probe ") {
+            return Err(format!("{name} isn't a probe device: its volume stays as it is"));
+        }
+        let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(at("Activate"))?;
+        let hardware = unsafe { volume.QueryHardwareSupport() }.map_err(at("QueryHardwareSupport"))?;
+        // ENDPOINT_HARDWARE_SUPPORT_VOLUME and _MUTE
+        if hardware & 3 != 3 {
+            return Err(format!("{name}: Windows doesn't use the device's volume and mute controls ({hardware:#x})"));
+        }
+        unsafe { volume.SetMasterVolumeLevel(-20.0, std::ptr::null()) }.map_err(at("SetMasterVolumeLevel"))?;
+        unsafe { volume.SetMute(false, std::ptr::null()) }.map_err(at("SetMute"))?;
+        let db = unsafe { volume.GetMasterVolumeLevel() }.map_err(at("GetMasterVolumeLevel"))?;
+        println!("{name}: {db:.1} dB, hardware support {hardware:#x}");
         Ok(())
     }
 

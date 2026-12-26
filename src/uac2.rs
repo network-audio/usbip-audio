@@ -11,6 +11,10 @@
 //! unplugged until the application says it's connected ([`Uac2Device::set_capture_connected`]), e.g. while
 //! nothing is sending the audio it records. Changes reach Windows through the AudioControl interface's interrupt
 //! endpoint.
+//!
+//! The playback path can have volume and mute controls ([`Uac2Config::playback_volume`]): Windows then leaves the
+//! samples as applications played them (also those captured from the output, by loopback) and sends its settings to
+//! the device ([`Uac2Streams::volume`]). It remembers them for each device, and sends them again when it's back.
 
 use crate::device::{IsoEndpoint, IsoTiming, Notifier, Setup, Speed, UsbDevice, EPIPE};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +36,14 @@ const PLAYBACK_INPUT_TERMINAL: u8 = 2;
 const PLAYBACK_OUTPUT_TERMINAL: u8 = 3;
 const CAPTURE_INPUT_TERMINAL: u8 = 4;
 const CAPTURE_OUTPUT_TERMINAL: u8 = 5;
+const PLAYBACK_FEATURE_UNIT: u8 = 6;
+/// Feature Unit control selectors
+const MUTE_CONTROL: u8 = 0x01;
+const VOLUME_CONTROL: u8 = 0x02;
+/// The volume's range and resolution, in 1/256 dB: -96 to 0 dB, in steps of 1/16 dB
+const VOLUME_MIN: i16 = -96 * 256;
+const VOLUME_MAX: i16 = 0;
+const VOLUME_STEP: i16 = 16;
 
 const STRING_MANUFACTURER: u8 = 1;
 const STRING_PRODUCT: u8 = 2;
@@ -64,6 +76,29 @@ pub struct Uac2Config {
     /// Whether the capture terminal has a connector, unplugged until [`Uac2Device::set_capture_connected`];
     /// without, the input is always plugged in
     pub capture_connector: bool,
+    /// Whether the playback path has volume and mute controls (at most 61 channels). Windows then doesn't apply its
+    /// volume: the application must ([`Uac2Streams::volume`]). Windows remembers whether an output has them:
+    /// a device that gets them later needs another serial number.
+    pub playback_volume: bool,
+}
+
+/// Windows' volume and mute settings for the playback path, of all channels together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Volume {
+    /// -96 (the slider's bottom) to 0 dB
+    pub db: f32,
+    pub muted: bool,
+}
+
+impl Volume {
+    /// What to multiply the samples by: exactly 1 at full volume, 0 when muted or at the slider's bottom.
+    pub fn gain(&self) -> f32 {
+        if self.muted || self.db <= VOLUME_MIN as f32 / 256.0 {
+            0.0
+        } else {
+            10f32.powf(self.db / 20.0)
+        }
+    }
 }
 
 impl Uac2Config {
@@ -99,6 +134,10 @@ impl Uac2Config {
                 ));
             }
         }
+        if self.playback_volume && self.playback_channels > 61 {
+            // a Feature Unit descriptor of at most 255 bytes, 4 per channel
+            return Err(format!("{} playback channels: at most 61 with volume controls", self.playback_channels));
+        }
         Ok(())
     }
 }
@@ -112,6 +151,9 @@ pub trait Uac2Streams: Send + Sync {
     /// Fills the interleaved samples Windows records, for the frames starting at `frame`, which have just
     /// passed.
     fn capture(&self, frame: u64, samples: &mut [i32]);
+    /// Windows set the volume or mute of the playback path, which has the controls
+    /// ([`Uac2Config::playback_volume`]).
+    fn volume(&self, _volume: Volume) {}
 }
 
 /// Lets the application keep a reference to its streams.
@@ -121,6 +163,9 @@ impl<T: Uac2Streams + ?Sized> Uac2Streams for std::sync::Arc<T> {
     }
     fn capture(&self, frame: u64, samples: &mut [i32]) {
         (**self).capture(frame, samples)
+    }
+    fn volume(&self, volume: Volume) {
+        (**self).volume(volume)
     }
 }
 
@@ -132,6 +177,15 @@ struct State {
     /// microframe carries (at e.g. 44.1 kHz, 5 or 6), so a transfer continuing the last one goes on from its
     /// end, rather than from the clock's frame position, which may differ by a frame.
     playback_end: Option<(u64, u64)>,
+    /// In 1/256 dB
+    volume: i16,
+    muted: bool,
+}
+
+impl State {
+    fn volume(&self) -> Volume {
+        Volume { db: self.volume as f32 / 256.0, muted: self.muted }
+    }
 }
 
 pub struct Uac2Device<S: Uac2Streams> {
@@ -203,6 +257,38 @@ impl<S: Uac2Streams> Uac2Device<S> {
 
     fn has_connector(&self) -> bool {
         self.config.capture_connector && self.config.capture_channels > 0
+    }
+
+    fn has_volume(&self) -> bool {
+        self.config.playback_volume && self.config.playback_channels > 0
+    }
+
+    /// The volume and mute Windows last set: full volume until it does, and without the controls.
+    pub fn volume(&self) -> Volume {
+        self.state.lock().unwrap().volume()
+    }
+
+    /// Requests to the playback path's Feature Unit: volume and mute, for all channels at once (channel 0).
+    fn volume_request(&self, state: &mut State, setup: Setup, data: &[u8]) -> Result<Vec<u8>, i32> {
+        let (selector, channel) = ((setup.value >> 8) as u8, setup.value as u8);
+        match (setup.request_type, setup.request, selector) {
+            _ if !self.has_volume() || channel != 0 => Err(EPIPE),
+            (0xa1, 0x01, MUTE_CONTROL) => Ok(vec![state.muted as u8]),
+            (0xa1, 0x01, VOLUME_CONTROL) => Ok(state.volume.to_le_bytes().to_vec()),
+            (0xa1, 0x02, VOLUME_CONTROL) => {
+                let range = [1, VOLUME_MIN, VOLUME_MAX, VOLUME_STEP]; // RANGE: one subrange
+                Ok(range.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
+            (0x21, 0x01, MUTE_CONTROL) if !data.is_empty() => {
+                state.muted = data[0] != 0;
+                Ok(vec![])
+            }
+            (0x21, 0x01, VOLUME_CONTROL) if data.len() >= 2 => {
+                state.volume = i16::from_le_bytes([data[0], data[1]]).clamp(VOLUME_MIN, VOLUME_MAX);
+                Ok(vec![])
+            }
+            _ => Err(EPIPE),
+        }
     }
 
     /// GET_CUR of the connector control: the channels connected (`AudioClusterDescriptor`), none when unplugged.
@@ -314,6 +400,14 @@ fn output_terminal(out: &mut Vec<u8>, id: u8, terminal_type: u16, source: u8, na
     out.extend_from_slice(&[0, source, CLOCK_ID, 0, 0, name]);
 }
 
+/// Mute and volume controls (host programmable) of the master channel, none of the single channels'.
+fn feature_unit(out: &mut Vec<u8>, id: u8, source: u8, channels: u16) {
+    out.extend_from_slice(&[6 + 4 * (channels as u8 + 1), 0x24, 0x06, id, source]);
+    out.extend_from_slice(&0x0fu32.to_le_bytes());
+    out.resize(out.len() + 4 * channels as usize, 0);
+    out.push(0);
+}
+
 impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
     fn speed(&self) -> Speed {
         Speed::High
@@ -340,8 +434,11 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
         if playback.is_some() {
             input_terminal(&mut ac, PLAYBACK_INPUT_TERMINAL, 0x0101, c.playback_channels, 0, 0); // USB streaming
             let label = name(&c.playback_name, STRING_PLAYBACK);
-            output_terminal(&mut ac, PLAYBACK_OUTPUT_TERMINAL, 0x0301, PLAYBACK_INPUT_TERMINAL, label);
-            // speaker
+            let source = if self.has_volume() { PLAYBACK_FEATURE_UNIT } else { PLAYBACK_INPUT_TERMINAL };
+            output_terminal(&mut ac, PLAYBACK_OUTPUT_TERMINAL, 0x0301, source, label); // speaker
+            if self.has_volume() {
+                feature_unit(&mut ac, PLAYBACK_FEATURE_UNIT, PLAYBACK_INPUT_TERMINAL, c.playback_channels);
+            }
         }
         if capture.is_some() {
             let label = name(&c.capture_name, STRING_CAPTURE);
@@ -408,6 +505,15 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
             (0x21 | 0xa1, _) if interface == 0 && (setup.index >> 8) as u8 == CLOCK_ID => {
                 drop(state);
                 self.clock_request(setup, data)
+            }
+            (0x21 | 0xa1, _) if interface == 0 && (setup.index >> 8) as u8 == PLAYBACK_FEATURE_UNIT => {
+                let reply = self.volume_request(&mut state, setup, data)?;
+                let volume = state.volume();
+                drop(state);
+                if setup.request_type == 0x21 {
+                    self.streams.volume(volume);
+                }
+                Ok(reply)
             }
             (0xa1, _) if interface == 0 && (setup.index >> 8) as u8 == CAPTURE_INPUT_TERMINAL => {
                 drop(state);
@@ -505,6 +611,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         played: Mutex<Vec<(u64, Vec<i32>)>>,
+        volumes: Mutex<Vec<Volume>>,
     }
 
     impl Uac2Streams for Recorder {
@@ -515,6 +622,9 @@ mod tests {
             for (i, s) in samples.iter_mut().enumerate() {
                 *s = (frame as i32 + i as i32) << 8;
             }
+        }
+        fn volume(&self, volume: Volume) {
+            self.volumes.lock().unwrap().push(volume);
         }
     }
 
@@ -532,6 +642,7 @@ mod tests {
             playback_name: Some("Out".into()),
             capture_name: None,
             capture_connector: false,
+            playback_volume: false,
         }
     }
 
@@ -601,6 +712,52 @@ mod tests {
         let plain = Uac2Device::new(config(2, 2), Recorder::default()).unwrap();
         assert!(plain.interrupt_endpoint(INTERRUPT_EP).is_none());
         assert!(plain.capture_connected(), "always plugged in without a connector");
+    }
+
+    #[test]
+    fn playback_volume_controls() {
+        let device = |playback, capture| {
+            let config = Uac2Config { playback_volume: true, ..config(playback, capture) };
+            Uac2Device::new(config, Recorder::default()).unwrap()
+        };
+        let stereo = device(2, 2);
+        let configuration = stereo.configuration_descriptor();
+        let all = descriptors(&configuration);
+        let unit = all.iter().find(|d| d[1] == 0x24 && d[2] == 0x06).unwrap();
+        assert_eq!(unit[..5], [18, 0x24, 0x06, PLAYBACK_FEATURE_UNIT, PLAYBACK_INPUT_TERMINAL]);
+        assert_eq!(unit[5..], [0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "of the master channel only");
+        let terminal = all.iter().find(|d| d[1] == 0x24 && d[2] == 0x03 && d[3] == PLAYBACK_OUTPUT_TERMINAL).unwrap();
+        assert_eq!(terminal[7], PLAYBACK_FEATURE_UNIT, "the speaker plays what comes out of the unit");
+        descriptors(&device(61, 0).configuration_descriptor());
+        assert!(!device(0, 2).configuration_descriptor().windows(3).any(|d| d == [18, 0x24, 0x06]));
+
+        let setup = |request_type, request, selector: u8, channel, length| Setup {
+            request_type,
+            request,
+            value: (selector as u16) << 8 | channel,
+            index: (PLAYBACK_FEATURE_UNIT as u16) << 8,
+            length,
+        };
+        let get = |device: &Uac2Device<Recorder>, request, selector, length| {
+            device.control(setup(0xa1, request, selector, 0, length), &[])
+        };
+        assert_eq!(get(&stereo, 2, VOLUME_CONTROL, 8).unwrap(), [1, 0, 0, 0xa0, 0, 0, 16, 0], "-96 to 0 dB");
+        assert_eq!(stereo.volume(), Volume { db: 0.0, muted: false });
+        assert_eq!(stereo.volume().gain(), 1.0, "samples unchanged");
+        let minus_24_db = (-24i16 * 256).to_le_bytes();
+        stereo.control(setup(0x21, 1, VOLUME_CONTROL, 0, 2), &minus_24_db).unwrap();
+        stereo.control(setup(0x21, 1, MUTE_CONTROL, 0, 1), &[1]).unwrap();
+        let set = [Volume { db: -24.0, muted: false }, Volume { db: -24.0, muted: true }];
+        assert_eq!(*stereo.streams().volumes.lock().unwrap(), set);
+        assert_eq!(stereo.volume(), set[1]);
+        assert!((set[0].gain() - 0.0631).abs() < 1e-4);
+        assert_eq!((set[1].gain(), Volume { db: -96.0, muted: false }.gain()), (0.0, 0.0));
+        assert_eq!(get(&stereo, 1, VOLUME_CONTROL, 2).unwrap(), minus_24_db);
+        assert_eq!(get(&stereo, 1, MUTE_CONTROL, 1).unwrap(), [1]);
+        assert!(stereo.control(setup(0x21, 1, VOLUME_CONTROL, 1, 2), &minus_24_db).is_err(), "a single channel");
+        let plain = Uac2Device::new(config(2, 2), Recorder::default()).unwrap();
+        assert!(get(&plain, 1, VOLUME_CONTROL, 2).is_err(), "without the controls");
+        assert!(Uac2Config { playback_volume: true, ..config(62, 0) }.validate().is_err());
     }
 
     #[test]
