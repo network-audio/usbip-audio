@@ -352,6 +352,7 @@ fn serve_imported(
             .name("usbip-interrupt".into())
             .spawn(move || complete_interrupts(&connection, &*device))?
     };
+    let _priority = AudioPriority::new();
     let result = read_urbs(&mut stream, &connection, &*device, active, stop, &**clock);
     let notifiers: Vec<Notifier> = {
         let mut pending = connection.pending.lock().unwrap();
@@ -482,8 +483,43 @@ fn log_failure(what: &str) {
     }
 }
 
+/// The current thread has the priority of Windows' audio threads (MMCSS "Pro Audio") while this lives: at normal
+/// priority it waits its turn when every core is busy, and the audio is late.
+struct AudioPriority(#[cfg(windows)] windows_sys::Win32::Foundation::HANDLE);
+
+impl AudioPriority {
+    #[cfg(windows)]
+    fn new() -> Self {
+        let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let mut index = 0;
+        // safety: a null-terminated string and a valid pointer
+        let handle =
+            unsafe { windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
+        if handle.is_null() {
+            eprintln!("USB/IP: no audio priority (MMCSS): {}", io::Error::last_os_error());
+        }
+        Self(handle)
+    }
+
+    #[cfg(not(windows))]
+    fn new() -> Self {
+        Self()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AudioPriority {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // safety: this thread's own registration
+            unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0) };
+        }
+    }
+}
+
 /// Completes isochronous transfers at the end of the time they cover.
 fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clock) {
+    let _priority = AudioPriority::new();
     let mut pending = connection.pending.lock().unwrap();
     loop {
         if pending.closed {

@@ -23,6 +23,8 @@ const CAPTURE_HZ: f64 = 1000.0;
 #[derive(Default)]
 struct Stats {
     playback_frames: AtomicU64,
+    /// how long after its first frame was due playback arrived, at worst (µs): it should be there ahead of time
+    playback_late_us: AtomicU64,
     /// per playback channel: largest sample, sign changes
     channels: Mutex<Vec<(i64, u64, bool)>>,
     capture_frames: AtomicU64,
@@ -36,12 +38,16 @@ struct Probe {
     playback_channels: usize,
     capture_channels: usize,
     rate: u32,
+    clock: Arc<MonotonicClock>,
     stats: Stats,
 }
 
 impl Uac2Streams for Probe {
     fn playback(&self, frame: u64, samples: &[i32]) {
         let frames = samples.len() / self.playback_channels;
+        let due_ns = (frame as u128 * 1_000_000_000 / self.rate as u128) as u64;
+        let late_ns = usbip_audio::Clock::now_ns(&*self.clock).saturating_sub(due_ns);
+        self.stats.playback_late_us.fetch_max(late_ns / 1000, Ordering::Relaxed);
         let last = self.stats.last_playback_frame.swap(frame + frames as u64, Ordering::Relaxed);
         if last != 0 && last != frame {
             self.stats.playback_gaps.fetch_add(1, Ordering::Relaxed);
@@ -84,7 +90,8 @@ fn serve(args: &[String]) -> Result<(), String> {
     let seconds: u64 = arg(args, "--seconds").unwrap_or("60").parse().map_err(|_| "--seconds")?;
     let port: u16 = arg(args, "--port").unwrap_or("0").parse().map_err(|_| "--port")?;
     let stop_file = arg(args, "--stop-file").map(std::path::PathBuf::from);
-    let server = Server::start(port, Arc::new(MonotonicClock::new())).map_err(|e| e.to_string())?;
+    let clock = Arc::new(MonotonicClock::new());
+    let server = Server::start(port, clock.clone()).map_err(|e| e.to_string())?;
     println!("USB/IP server on port {}", server.port());
 
     let mut devices = BTreeMap::new();
@@ -114,6 +121,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             playback_channels: playback as usize,
             capture_channels: capture as usize,
             rate,
+            clock: clock.clone(),
             stats: Default::default(),
         });
         let device = Arc::new(Uac2Device::new(config, probe.clone())?);
@@ -147,9 +155,11 @@ fn serve(args: &[String]) -> Result<(), String> {
         let silent: Vec<usize> =
             channels.iter().enumerate().filter(|(_, c)| c.0 < 1 << 20).map(|(i, _)| i + 1).collect();
         println!(
-            "{spec}: playback {playback} frames ({} s), {} discontinuities, capture {capture} frames ({} s)",
+            "{spec}: playback {playback} frames ({} s), {} discontinuities, at most {:.1} ms late, capture {capture} \
+             frames ({} s)",
             playback / probe.rate as u64,
             stats.playback_gaps.load(Ordering::Relaxed),
+            stats.playback_late_us.load(Ordering::Relaxed) as f64 / 1000.0,
             capture / probe.rate as u64
         );
         for (i, (peak, crossings, _)) in channels.iter().enumerate() {

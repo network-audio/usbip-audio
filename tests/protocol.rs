@@ -167,8 +167,8 @@ fn control_and_isochronous_transfers() {
     let descriptors = read(&mut stream, 4 * 16);
     assert!(descriptors.chunks(16).all(|d| be32(&d[8..12]) == 96));
 
-    // a capture transfer unlinked before its time never completes
-    stream.write_all(&submit(5, 1, 2, 8 * 96, 8, [0; 8], &[], &iso.repeat(2))).unwrap();
+    // a capture transfer (20 ms) unlinked before its time never completes
+    stream.write_all(&submit(5, 1, 2, 160 * 96, 160, [0; 8], &[], &iso.repeat(40))).unwrap();
     let mut unlink = vec![];
     for value in [2, 6, 0x0001_0001, 0, 2, 5] {
         unlink.extend_from_slice(&u32::to_be_bytes(value));
